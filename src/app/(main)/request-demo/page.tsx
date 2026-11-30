@@ -1,6 +1,7 @@
 "use client"
 
-import { useState } from "react"
+import { useRef, useState } from "react"
+import { Turnstile, type TurnstileInstance } from "@marsidev/react-turnstile"
 import {
   CheckCircle2,
   AlertCircle,
@@ -16,6 +17,8 @@ import {
   ArrowLeft,
   ArrowRight,
 } from "lucide-react"
+
+const TURNSTILE_SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || ""
 
 // ─── Static content (matches the approved mockup, field for field) ──────────
 
@@ -117,6 +120,11 @@ export default function RequestDemoPage() {
   const [isSubmitted, setIsSubmitted] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  // Spam protection
+  const [website, setWebsite] = useState("") // honeypot
+  const [turnstileToken, setTurnstileToken] = useState("")
+  const turnstileRef = useRef<TurnstileInstance>(null)
+
   const totalSteps = STEPS.length
 
   const update = (patch: Partial<FormState>) => {
@@ -144,9 +152,17 @@ export default function RequestDemoPage() {
     if (error) setError(null)
   }
 
+  // These checks mirror the server rules in /api/getstarted
   const validateStep = (): string | null => {
     if (step === 1) {
-      if (!formData.name || !formData.email || !formData.phone) return "Please fill in your name, email, and phone number."
+      const name = formData.name.trim()
+      const email = formData.email.trim()
+      const phone = formData.phone.trim()
+
+      if (!name || !email || !phone) return "Please fill in your name, email, and phone number."
+      if (name.length < 2) return "Name must be at least 2 characters."
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return "Please enter a valid email address."
+      if (phone.length < 5 || !/^[+\d\s()\-.]+$/.test(phone)) return "Please enter a valid phone number."
       if (!formData.entityType) return "Please select what best describes you."
     }
     if (step === 2) {
@@ -165,16 +181,34 @@ export default function RequestDemoPage() {
       setError(validationError)
       return
     }
+    setError(null)
     setStep((s) => Math.min(s + 1, totalSteps))
   }
 
-  const goBack = () => setStep((s) => Math.max(s - 1, 1))
+  const goBack = () => {
+    // The widget is removed when leaving step 3, so discard its token
+    setTurnstileToken("")
+    setError(null)
+    setStep((s) => Math.max(s - 1, 1))
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (isSubmitting) return
+
+    // Never send the request before the last step
+    if (step < totalSteps) {
+      goNext()
+      return
+    }
+
     const validationError = validateStep()
     if (validationError) {
       setError(validationError)
+      return
+    }
+    if (!turnstileToken) {
+      setError("Please complete the verification.")
       return
     }
 
@@ -185,18 +219,22 @@ export default function RequestDemoPage() {
       const response = await fetch("/api/getstarted", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formData),
+        body: JSON.stringify({ ...formData, website, turnstileToken }),
       })
 
-      const result = await response.json()
+      // The server may return a non-JSON error page
+      const result = await response.json().catch(() => ({}))
       if (!response.ok) {
-        throw new Error(result.error || result.details?.[0]?.message || "Failed to submit request")
+        throw new Error(result.error || "Failed to submit request. Please try again.")
       }
 
       setIsSubmitted(true)
-    } catch (err: any) {
-      setError(err.message || "Failed to submit request. Please try again.")
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to submit request. Please try again.")
     } finally {
+      // Each token works only once
+      turnstileRef.current?.reset()
+      setTurnstileToken("")
       setIsSubmitting(false)
     }
   }
@@ -215,12 +253,15 @@ export default function RequestDemoPage() {
             schedule your demo at a time that works for you.
           </p>
           <p className="text-sm text-muted-foreground font-body mb-8">
-            We&apos;ve sent a confirmation to <strong className="text-foreground">{formData.email}</strong>.
+            We&apos;ll contact you at <strong className="text-foreground">{formData.email}</strong>.
           </p>
           <button
+            type="button"
             onClick={() => {
               setIsSubmitted(false)
               setFormData(EMPTY_FORM)
+              setWebsite("")
+              setError(null)
               setStep(1)
             }}
             className="bg-primary text-primary-foreground font-bold px-8 py-3 rounded-lg hover:opacity-90 transition-all font-body"
@@ -279,13 +320,30 @@ export default function RequestDemoPage() {
           </div>
 
           {error && (
-            <div className="mb-8 flex items-start gap-3 bg-destructive/10 border border-destructive/30 text-destructive rounded-lg px-4 py-3 font-body text-sm">
+            <div
+              role="alert"
+              className="mb-8 flex items-start gap-3 bg-destructive/10 border border-destructive/30 text-destructive rounded-lg px-4 py-3 font-body text-sm"
+            >
               <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
               <span>{error}</span>
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="relative min-h-[500px] flex flex-col">
+          <form onSubmit={handleSubmit} noValidate className="relative min-h-[500px] flex flex-col">
+            {/* Honeypot: hidden from people, bots tend to fill it */}
+            <div style={{ position: "absolute", left: "-9999px" }} aria-hidden="true">
+              <label htmlFor="website">Leave this field empty</label>
+              <input
+                id="website"
+                type="text"
+                name="website"
+                tabIndex={-1}
+                autoComplete="off"
+                value={website}
+                onChange={(e) => setWebsite(e.target.value)}
+              />
+            </div>
+
             <div className="flex-1">
               {/* STEP 1: INTRODUCTION */}
               {step === 1 && (
@@ -297,6 +355,8 @@ export default function RequestDemoPage() {
                       <input
                         type="text"
                         required
+                        maxLength={100}
+                        autoComplete="name"
                         placeholder="Jane Doe"
                         value={formData.name}
                         onChange={(e) => update({ name: e.target.value })}
@@ -324,6 +384,8 @@ export default function RequestDemoPage() {
                       <input
                         type="email"
                         required
+                        maxLength={100}
+                        autoComplete="email"
                         placeholder="jane@organization.org"
                         value={formData.email}
                         onChange={(e) => update({ email: e.target.value })}
@@ -336,6 +398,8 @@ export default function RequestDemoPage() {
                       <input
                         type="tel"
                         required
+                        maxLength={25}
+                        autoComplete="tel"
                         placeholder="+254 --- --- ---"
                         value={formData.phone}
                         onChange={(e) => update({ phone: e.target.value })}
@@ -448,6 +512,27 @@ export default function RequestDemoPage() {
                       support solutions. We respect your privacy.
                     </span>
                   </label>
+
+                  {/* Human verification */}
+                  <div className="flex justify-center">
+                    {TURNSTILE_SITE_KEY ? (
+                      <Turnstile
+                        ref={turnstileRef}
+                        siteKey={TURNSTILE_SITE_KEY}
+                        onSuccess={(token) => {
+                          setTurnstileToken(token)
+                          setError(null)
+                        }}
+                        onExpire={() => setTurnstileToken("")}
+                        onError={() => {
+                          setTurnstileToken("")
+                          setError("Verification could not load. Please refresh the page and try again.")
+                        }}
+                      />
+                    ) : (
+                      <p className="text-sm text-destructive font-body">This form is temporarily unavailable.</p>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -469,8 +554,10 @@ export default function RequestDemoPage() {
               )}
 
               <div className="ml-auto flex gap-4">
+                {/* Separate keys stop React reusing "Continue" as the submit button mid-click */}
                 {step < totalSteps ? (
                   <button
+                    key="continue"
                     type="button"
                     onClick={goNext}
                     disabled={isSubmitting}
@@ -481,8 +568,9 @@ export default function RequestDemoPage() {
                   </button>
                 ) : (
                   <button
+                    key="submit"
                     type="submit"
-                    disabled={isSubmitting}
+                    disabled={isSubmitting || !turnstileToken}
                     className="bg-primary text-primary-foreground font-bold px-10 py-4 rounded-lg shadow-xl hover:scale-105 active:scale-95 transition-all flex items-center gap-2 font-body disabled:opacity-50 disabled:hover:scale-100"
                   >
                     {isSubmitting ? (

@@ -1,30 +1,58 @@
 // app/contact/page.tsx
 "use client"
 
-import { useState } from "react"
+import { useRef, useState } from "react"
+import { Turnstile, type TurnstileInstance } from "@marsidev/react-turnstile"
 import { Label } from "@/components/ui/label"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Button } from "@/components/ui/button"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { AlertCircle, CheckCircle2, Mail } from "lucide-react"
-import Head from "next/head"
+
+const TURNSTILE_SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || ""
+const VERIFICATION_LOAD_ERROR = "Verification could not load. Please refresh the page and try again."
+
+const EMPTY_FORM = {
+  firstName: "",
+  lastName: "",
+  email: "",
+  companyName: "",
+  companyUrl: "",
+  message: "",
+}
+
+// Adds https:// if the visitor left it out
+const normalizeUrl = (url: string): string => {
+  const trimmed = url.trim()
+  if (!trimmed) return ""
+  return trimmed.includes("://") ? trimmed : `https://${trimmed}`
+}
+
+const isValidUrl = (url: string): boolean => {
+  try {
+    const parsed = new URL(url)
+    return (
+      /^https?:\/\//i.test(url) &&
+      parsed.hostname.includes(".") &&
+      !/\s/.test(url)
+    )
+  } catch {
+    return false
+  }
+}
 
 export default function Contact() {
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [isSubmitted, setIsSubmitted] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [formData, setFormData] = useState({
-    firstName: "",
-    lastName: "",
-    email: "",
-    companyName: "",
-    companyUrl: "",
-    message: "",
-    subject: "General Inquiry"
-  })
-
+  const [formData, setFormData] = useState(EMPTY_FORM)
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({})
+
+  // Spam protection
+  const [website, setWebsite] = useState("") // honeypot
+  const [turnstileToken, setTurnstileToken] = useState("")
+  const turnstileRef = useRef<TurnstileInstance>(null)
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target
@@ -32,7 +60,7 @@ export default function Contact() {
       ...prev,
       [name]: value
     }))
-    
+
     // Clear validation error for this field
     if (validationErrors[name]) {
       setValidationErrors(prev => {
@@ -41,43 +69,28 @@ export default function Contact() {
         return newErrors
       })
     }
-    
+
     if (error) setError(null)
   }
 
-  // Simple URL validation that accepts most formats
-  const isValidUrl = (url: string): boolean => {
-    if (!url.trim()) return true // Empty is valid (optional field)
-    
-    try {
-      // Try to create a URL object with the input
-      // Add protocol if missing
-      let testUrl = url.trim()
-      if (!testUrl.includes('://')) {
-        testUrl = 'http://' + testUrl
-      }
-      new URL(testUrl)
-      return true
-    } catch {
-      return false
-    }
-  }
-
+  // These checks mirror the server rules in /api/contact
   const validateForm = (): boolean => {
     const errors: Record<string, string> = {}
+    const firstName = formData.firstName.trim()
+    const lastName = formData.lastName.trim()
+    const email = formData.email.trim()
+    const companyName = formData.companyName.trim()
+    const companyUrl = normalizeUrl(formData.companyUrl)
 
-    // Required fields validation
-    if (!formData.firstName.trim()) errors.firstName = "First name is required"
-    if (!formData.lastName.trim()) errors.lastName = "Last name is required"
-    if (!formData.email.trim()) {
+    if (firstName.length < 2) errors.firstName = "First name must be at least 2 characters"
+    if (lastName.length < 2) errors.lastName = "Last name must be at least 2 characters"
+    if (!email) {
       errors.email = "Email is required"
-    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email)) {
+    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       errors.email = "Please enter a valid email address"
     }
-    if (!formData.companyName.trim()) errors.companyName = "Organization name is required"
-
-    // Optional URL validation - only validate if there's content
-    if (formData.companyUrl.trim() && !isValidUrl(formData.companyUrl)) {
+    if (companyName.length < 2) errors.companyName = "Organization name must be at least 2 characters"
+    if (companyUrl && (companyUrl.length > 200 || !isValidUrl(companyUrl))) {
       errors.companyUrl = "Please enter a valid website URL (e.g., example.com or https://example.com)"
     }
 
@@ -87,67 +100,49 @@ export default function Contact() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    
-    if (!validateForm()) {
+    if (isSubmitting || !validateForm()) return
+
+    if (!turnstileToken) {
+      setError("Please complete the verification.")
       return
     }
-    
+
     setIsSubmitting(true)
     setError(null)
 
     try {
-      // Clean up URL - add protocol if missing
-      let cleanedCompanyUrl = formData.companyUrl.trim()
-      if (cleanedCompanyUrl && !cleanedCompanyUrl.includes('://')) {
-        cleanedCompanyUrl = 'https://' + cleanedCompanyUrl
-      }
-
-      const response = await fetch('/api/contact', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+      const response = await fetch("/api/contact", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ...formData,
-          companyUrl: cleanedCompanyUrl || undefined // Send undefined if empty
+          companyUrl: normalizeUrl(formData.companyUrl),
+          website,
+          turnstileToken,
         }),
       })
 
-      const result = await response.json()
-
+      // The server may return a non-JSON error page
+      const result = await response.json().catch(() => ({}))
       if (!response.ok) {
-        throw new Error(result.error || result.details?.[0]?.message || 'Failed to submit form')
+        throw new Error(result.error || "Failed to submit form. Please try again.")
       }
 
       setIsSubmitted(true)
-      setFormData({
-        firstName: "",
-        lastName: "",
-        email: "",
-        companyName: "",
-        companyUrl: "",
-        message: "",
-        subject: "General Inquiry"
-      })
-      
-    } catch (error: any) {
-      console.error("Error submitting contact form:", error)
-      setError(error.message || "Failed to submit form. Please try again.")
+      setFormData(EMPTY_FORM)
+      setWebsite("")
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to submit form. Please try again.")
     } finally {
+      // Each token works only once
+      turnstileRef.current?.reset()
+      setTurnstileToken("")
       setIsSubmitting(false)
     }
   }
 
   return (
     <>
-      <Head>
-        <title>Contact Nyansapo AI | Get in Touch</title>
-        <meta 
-          name="description" 
-          content="Contact Nyansapo AI team for inquiries, partnerships, and support. We&apos;re here to help transform education through AI-powered assessments." 
-        />
-      </Head>
-      
       {isSubmitted ? (
         <div className="min-h-screen bg-gradient-to-b from-background via-blue-50/20 to-background pt-24 pb-16">
           <div className="container mx-auto px-4 max-w-6xl">
@@ -159,12 +154,13 @@ export default function Contact() {
                 Message Sent Successfully!
               </h1>
               <p className="text-xl text-muted-foreground max-w-2xl mx-auto">
-                Thank you for reaching out to Nyansapo AI. We&apos;ve sent a confirmation email and will get back to you within 24-48 hours.
+                Thank you for reaching out to Nyansapo AI. We&apos;ve received your message and will get back to you within 24-48 hours.
               </p>
             </div>
 
             <div className="text-center mt-12">
-              <Button 
+              <Button
+                type="button"
                 onClick={() => setIsSubmitted(false)}
                 className="bg-gradient-to-r from-primary to-primary/80 hover:from-primary/90 hover:to-primary/70 text-primary-foreground"
                 size="lg"
@@ -184,19 +180,19 @@ export default function Contact() {
                   YOU&apos;RE JUST ONE<br />CLICK AWAY
                 </h2>
                 <div className="w-20 h-1 bg-[#60a5fa] mb-8"></div>
-                
+
                 <div className="flex items-start">
                   <div className="rotate-180 mr-6" style={{ writingMode: 'vertical-rl' }}>
                     <h3 className="font-bold text-lg tracking-wider text-[#1e293b] whitespace-nowrap">
                       CONTACT US
                     </h3>
                   </div>
-                  
+
                   <div className="space-y-6 flex-1">
                     <div className="flex items-center gap-3">
                       <Mail className="h-5 w-5 text-[#60a5fa]" />
-                      <a 
-                        href="mailto:info@nyansapoai.app" 
+                      <a
+                        href="mailto:info@nyansapoai.app"
                         className="text-sm text-[#1e293b] hover:text-[#60a5fa] hover:underline transition-colors"
                       >
                         info@nyansapoai.app
@@ -204,17 +200,17 @@ export default function Contact() {
                     </div>
 
                     <div className="flex items-center gap-3">
-                      <svg 
-                        className="h-5 w-5 text-[#1e293b]" 
-                        fill="currentColor" 
+                      <svg
+                        className="h-5 w-5 text-[#1e293b]"
+                        fill="currentColor"
                         viewBox="0 0 24 24"
                         aria-label="Instagram"
                       >
                         <path d="M12 2.163c3.204 0 3.584.012 4.85.07 3.252.148 4.771 1.691 4.919 4.919.058 1.265.069 1.645.069 4.849 0 3.205-.012 3.584-.069 4.849-.149 3.225-1.664 4.771-4.919 4.919-1.266.058-1.644.07-4.85.07-3.204 0-3.584-.012-4.849-.07-3.26-.149-4.771-1.699-4.919-4.92-.058-1.265-.07-1.644-.07-4.849 0-3.204.013-3.583.07-4.849.149-3.227 1.664-4.771 4.919-4.919 1.266-.057 1.645-.069 4.849-.069zm0-2.163c-3.259 0-3.667.014-4.947.072-4.358.2-6.78 2.618-6.98 6.98-.059 1.281-.073 1.689-.073 4.948 0 3.259.014 3.668.072 4.948.2 4.358 2.618 6.78 6.98 6.98 1.281.058 1.689.072 4.948.072 3.259 0 3.668-.014 4.948-.072 4.354-.2 6.782-2.618 6.979-6.98.059-1.28.073-1.689.073-4.948 0-3.259-.014-3.667-.072-4.947-.196-4.354-2.617-6.78-6.979-6.98-1.281-.059-1.69-.073-4.949-.073zm0 5.838c-3.403 0-6.162 2.759-6.162 6.162s2.759 6.163 6.162 6.163 6.162-2.759 6.162-6.163c0-3.403-2.759-6.162-6.162-6.162zm0 10.162c-2.209 0-4-1.79-4-4 0-2.209 1.791-4 4-4s4 1.791 4 4c0 2.21-1.791 4-4 4zm6.406-11.845c-.796 0-1.441.645-1.441 1.44s.645 1.44 1.441 1.44c.795 0 1.439-.645 1.439-1.44s-.644-1.44-1.439-1.44z"/>
                       </svg>
-                      <a 
-                        href="https://instagram.com/nyansapo_ai" 
-                        target="_blank" 
+                      <a
+                        href="https://instagram.com/nyansapo_ai"
+                        target="_blank"
                         rel="noopener noreferrer"
                         className="text-sm text-[#1e293b] hover:text-[#60a5fa] hover:underline transition-colors"
                       >
@@ -223,17 +219,17 @@ export default function Contact() {
                     </div>
 
                     <div className="flex items-center gap-3">
-                      <svg 
-                        className="h-5 w-5 text-[#1e293b]" 
-                        fill="currentColor" 
+                      <svg
+                        className="h-5 w-5 text-[#1e293b]"
+                        fill="currentColor"
                         viewBox="0 0 24 24"
                         aria-label="LinkedIn"
                       >
                         <path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433c-1.144 0-2.063-.926-2.063-2.065 0-1.138.92-2.063 2.063-2.063 1.14 0 2.064.925 2.064 2.063 0 1.139-.925 2.065-2.064 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/>
                       </svg>
-                      <a 
-                        href="https://linkedin.com/company/nyansapo-ai" 
-                        target="_blank" 
+                      <a
+                        href="https://linkedin.com/company/nyansapo-ai"
+                        target="_blank"
                         rel="noopener noreferrer"
                         className="text-sm text-[#1e293b] hover:text-[#60a5fa] hover:underline transition-colors"
                       >
@@ -246,7 +242,7 @@ export default function Contact() {
 
               <div className="mt-auto pt-8 border-t border-gray-200">
                 <p className="text-xs text-gray-500 text-center">
-                  We typically respond within 24 hours
+                  We typically respond within 24-48 hours
                 </p>
               </div>
             </div>
@@ -262,13 +258,27 @@ export default function Contact() {
               </div>
 
               {error && (
-                <Alert variant="destructive" className="mb-6">
+                <Alert variant="destructive" className="mb-6 bg-red-50">
                   <AlertCircle className="h-4 w-4" />
                   <AlertDescription>{error}</AlertDescription>
                 </Alert>
               )}
 
-              <form onSubmit={handleSubmit} className="space-y-6">
+              <form onSubmit={handleSubmit} noValidate className="space-y-6">
+                {/* Honeypot: hidden from people, bots tend to fill it */}
+                <div style={{ position: "absolute", left: "-9999px" }} aria-hidden="true">
+                  <label htmlFor="website">Leave this field empty</label>
+                  <input
+                    id="website"
+                    type="text"
+                    name="website"
+                    tabIndex={-1}
+                    autoComplete="off"
+                    value={website}
+                    onChange={(e) => setWebsite(e.target.value)}
+                  />
+                </div>
+
                 <div className="grid md:grid-cols-2 gap-6">
                   <div className="space-y-2">
                     <Label htmlFor="firstName" className="text-white text-sm">
@@ -281,6 +291,8 @@ export default function Contact() {
                       onChange={handleChange}
                       className="bg-[#3d4d66] border-0 text-white placeholder:text-gray-400 rounded-lg h-12"
                       required
+                      maxLength={50}
+                      autoComplete="given-name"
                       disabled={isSubmitting}
                       placeholder="Enter your first name"
                     />
@@ -299,6 +311,8 @@ export default function Contact() {
                       onChange={handleChange}
                       className="bg-[#3d4d66] border-0 text-white placeholder:text-gray-400 rounded-lg h-12"
                       required
+                      maxLength={50}
+                      autoComplete="family-name"
                       disabled={isSubmitting}
                       placeholder="Enter your last name"
                     />
@@ -320,6 +334,8 @@ export default function Contact() {
                       onChange={handleChange}
                       className="bg-[#3d4d66] border-0 text-white placeholder:text-gray-400 rounded-lg h-12"
                       required
+                      maxLength={100}
+                      autoComplete="organization"
                       disabled={isSubmitting}
                       placeholder="Your company or organization"
                     />
@@ -337,6 +353,7 @@ export default function Contact() {
                       value={formData.companyUrl}
                       onChange={handleChange}
                       className="bg-[#3d4d66] border-0 text-white placeholder:text-gray-400 rounded-lg h-12"
+                      maxLength={200}
                       disabled={isSubmitting}
                       placeholder="example.com or https://example.com"
                     />
@@ -358,6 +375,8 @@ export default function Contact() {
                     onChange={handleChange}
                     className="bg-[#3d4d66] border-0 text-white placeholder:text-gray-400 rounded-lg h-12"
                     required
+                    maxLength={100}
+                    autoComplete="email"
                     disabled={isSubmitting}
                     placeholder="your.email@example.com"
                   />
@@ -376,14 +395,39 @@ export default function Contact() {
                     value={formData.message}
                     onChange={handleChange}
                     className="bg-[#3d4d66] border-0 text-white placeholder:text-gray-400 rounded-lg min-h-[120px] resize-none"
+                    maxLength={1000}
                     disabled={isSubmitting}
                     placeholder="How can we help you?"
                   />
+                  <p className="text-gray-400 text-xs text-right">{formData.message.length}/1000</p>
+                </div>
+
+                {/* Human verification */}
+                <div className="flex justify-center">
+                  {TURNSTILE_SITE_KEY ? (
+                    <Turnstile
+                      ref={turnstileRef}
+                      siteKey={TURNSTILE_SITE_KEY}
+                      options={{ theme: "dark" }}
+                      onSuccess={(token) => {
+                        setTurnstileToken(token)
+                        // Clear only verification errors, so server errors stay visible
+                        setError((current) => (current === VERIFICATION_LOAD_ERROR ? null : current))
+                      }}
+                      onExpire={() => setTurnstileToken("")}
+                      onError={() => {
+                        setTurnstileToken("")
+                        setError(VERIFICATION_LOAD_ERROR)
+                      }}
+                    />
+                  ) : (
+                    <p className="text-sm text-red-400">This form is temporarily unavailable.</p>
+                  )}
                 </div>
 
                 <Button
                   type="submit"
-                  disabled={isSubmitting}
+                  disabled={isSubmitting || !turnstileToken}
                   className="w-full bg-[#60a5fa] hover:bg-[#3b82f6] text-white font-semibold py-6 text-base rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isSubmitting ? (

@@ -2,41 +2,20 @@
 import { NextRequest, NextResponse } from 'next/server'
 import nodemailer from 'nodemailer'
 import { z } from 'zod'
-
-// ─── Validation Schema (matches the 3-step Introduction/Needs/Solutions form) ──
-const demoRequestSchema = z.object({
-  name: z.string().min(2, "Name must be at least 2 characters"),
-  country: z.string().min(1, "Country is required"),
-  email: z.string().email("Invalid email address"),
-  phone: z.string().min(5, "Phone number must be at least 5 characters"),
-  entityType: z.string().min(1, "Please select what best describes you"),
-  needs: z.array(z.string()).min(1, "At least one need must be selected"),
-  solutions: z.array(z.string()).min(1, "At least one solution must be selected"),
-  consent: z.literal(true, {
-    errorMap: () => ({ message: "Consent is required to submit this request" }),
-  }),
-})
-
-// Configure Nodemailer transporter
-const createTransporter = () => {
-  if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
-    throw new Error('SMTP credentials are not configured')
-  }
-
-  return nodemailer.createTransport({
-    service: 'gmail',
-    auth: {
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASS,
-    },
-  })
-}
+import {
+  formsDisabledResponse,
+  escapeHtml,
+  oneLine,
+  getClientIp,
+  rateLimit,
+  verifyTurnstile,
+} from '@/lib/formSecurity'
 
 // ─── Brand tokens (hex equivalents of your theme's --background/--accent/--primary) ─
 const BRAND = {
-  dark: '#182c49',      // ≈ hsl(216.9, 56%, 18%) — your dark-mode --background
-  blue: '#5aa2ce',       // ≈ hsl(203, 54%, 58%) — your --accent
-  yellow: '#f7cc1c',     // ≈ hsl(47.9, 95.8%, 53.1%) — your --primary
+  dark: '#182c49',
+  blue: '#5aa2ce',
+  yellow: '#f7cc1c',
   surface: '#fafaf5',
   surfaceMuted: '#f1f5f9',
   textMuted: '#4a5568',
@@ -44,24 +23,57 @@ const BRAND = {
 }
 
 const ENTITY_TYPE_LABELS: Record<string, string> = {
-  "School Network": "School / School Network",
-  "NGO": "NGO / Education Program",
-  "Government": "Government",
-  "Parent": "Parent / Caregiver",
-  "Other": "Other",
+  'School Network': 'School / School Network',
+  NGO: 'NGO / Education Program',
+  Government: 'Government',
+  Parent: 'Parent / Caregiver',
+  Other: 'Other',
 }
 
 const DEMO_BOOKING_URL = 'https://calendar.app.google/Zk4SJDj6XtUtRS4H8'
 
-function escapeHtml(value: string) {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
+// ─── Validation Schema (3-step Introduction / Needs / Solutions form) ─────────
+// Every field has a maximum length, and entityType must be one of the known values.
+const demoRequestSchema = z.object({
+  name: z.string().trim().min(2, 'Name must be at least 2 characters').max(100),
+  country: z.string().trim().min(1, 'Country is required').max(60),
+  email: z.string().trim().email('Invalid email address').max(100),
+  phone: z
+    .string()
+    .trim()
+    .min(5, 'Phone number must be at least 5 characters')
+    .max(25)
+    .regex(/^[+\d\s()\-.]+$/, 'Invalid phone number'),
+  entityType: z.enum(Object.keys(ENTITY_TYPE_LABELS) as [string, ...string[]]),
+  needs: z.array(z.string().trim().min(1).max(100)).min(1).max(15),
+  solutions: z.array(z.string().trim().min(1).max(100)).min(1).max(15),
+  consent: z.literal(true, {
+    errorMap: () => ({ message: 'Consent is required to submit this request' }),
+  }),
+  website: z.string().optional().default(''), // honeypot field
+  turnstileToken: z.string().min(1),
+})
+
+// Created once and reused
+let transporter: nodemailer.Transporter | null = null
+function getTransporter() {
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
+    throw new Error('SMTP credentials are not configured')
+  }
+  if (!transporter) {
+    transporter = nodemailer.createTransport({
+      service: 'gmail',
+      auth: {
+        user: process.env.SMTP_USER,
+        pass: process.env.SMTP_PASS,
+      },
+    })
+  }
+  return transporter
 }
 
 function row(label: string, value: string) {
+  // `value` must already be escaped or trusted HTML
   return `
     <tr>
       <td style="padding:10px 0;border-bottom:1px solid ${BRAND.border};font-family:Arial,sans-serif;font-size:13px;color:${BRAND.textMuted};width:180px;vertical-align:top;">${escapeHtml(label)}</td>
@@ -79,13 +91,45 @@ function sectionTitle(label: string) {
 }
 
 export async function POST(request: NextRequest) {
+  // 1. Kill switch
+  const blocked = formsDisabledResponse()
+  if (blocked) return blocked
+
   try {
+    const ip = getClientIp(request)
+
+    // 2. Rate limit per IP: 3 submissions per hour
+    if (!rateLimit(`getstarted:ip:${ip}`, 3, 60 * 60 * 1000)) {
+      return NextResponse.json({ error: 'Too many requests. Try again later.' }, { status: 429 })
+    }
+
     const body = await request.json()
 
-    // Validate request body
-    const validatedData = demoRequestSchema.parse(body)
+    // 3. Honeypot: pretend success so bots do not adapt
+    if (body?.website) {
+      return NextResponse.json({ success: true }, { status: 200 })
+    }
+
+    // 4. Human check
+    const human = await verifyTurnstile(body?.turnstileToken, ip)
+    if (!human) {
+      return NextResponse.json({ error: 'Verification failed. Please try again.' }, { status: 400 })
+    }
+
+    // 5. Validate
+    const parsed = demoRequestSchema.safeParse(body)
+    if (!parsed.success) {
+      return NextResponse.json({ error: 'Please check your details and try again.' }, { status: 400 })
+    }
+    const validatedData = parsed.data
+
+    // 6. Limit per email address: 2 per day
+    if (!rateLimit(`getstarted:email:${validatedData.email.toLowerCase()}`, 2, 24 * 60 * 60 * 1000)) {
+      return NextResponse.json({ error: 'Too many requests. Try again later.' }, { status: 429 })
+    }
 
     const entityTypeDisplay = ENTITY_TYPE_LABELS[validatedData.entityType] || validatedData.entityType
+    const safeName = oneLine(validatedData.name)
 
     // ── Internal notification email ─────────────────────────────────────────
     const emailContent = `
@@ -93,7 +137,7 @@ New Demo Request Received!
 
 Contact Information:
 --------------------
-Full Name: ${validatedData.name}
+Full Name: ${safeName}
 Country: ${validatedData.country}
 Email: ${validatedData.email}
 Phone: ${validatedData.phone}
@@ -124,12 +168,12 @@ This request was submitted through the Nyansapo AI demo request form.
           </tr>
           <tr>
             <td style="padding:32px;">
-              <h1 style="margin:0 0 4px 0;font-family:Arial,sans-serif;font-size:20px;color:${BRAND.dark};">${escapeHtml(validatedData.name)}</h1>
+              <h1 style="margin:0 0 4px 0;font-family:Arial,sans-serif;font-size:20px;color:${BRAND.dark};">${escapeHtml(safeName)}</h1>
               <p style="margin:0 0 16px 0;font-family:Arial,sans-serif;font-size:14px;color:${BRAND.textMuted};">${escapeHtml(entityTypeDisplay)} · ${escapeHtml(validatedData.country)}</p>
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
                 ${sectionTitle('Contact')}
-                ${row('Email', `<a href="mailto:${validatedData.email}" style="color:${BRAND.blue};text-decoration:none;">${escapeHtml(validatedData.email)}</a>`)}
-                ${row('Phone', `<a href="tel:${validatedData.phone}" style="color:${BRAND.blue};text-decoration:none;">${escapeHtml(validatedData.phone)}</a>`)}
+                ${row('Email', `<a href="mailto:${escapeHtml(validatedData.email)}" style="color:${BRAND.blue};text-decoration:none;">${escapeHtml(validatedData.email)}</a>`)}
+                ${row('Phone', `<a href="tel:${escapeHtml(validatedData.phone)}" style="color:${BRAND.blue};text-decoration:none;">${escapeHtml(validatedData.phone)}</a>`)}
                 ${row('Country', escapeHtml(validatedData.country))}
                 ${sectionTitle('Needs & Solutions')}
                 ${row('Needs', escapeHtml(validatedData.needs.join(', ')))}
@@ -151,9 +195,27 @@ This request was submitted through the Nyansapo AI demo request form.
 </body>
 </html>`
 
-    // ── User confirmation email ─────────────────────────────────────────────
-    const userEmailContent = `
-Dear ${validatedData.name},
+    const mailer = getTransporter()
+
+    // 7. Email to your team (the only email sent by default)
+    await mailer.sendMail({
+      from: `"Nyansapo AI" <${process.env.SMTP_USER}>`,
+      to: process.env.SMTP_USER,
+      replyTo: validatedData.email,
+      subject: `New Demo Request: ${safeName} (${entityTypeDisplay})`,
+      text: emailContent,
+      html: internalHtml,
+    })
+
+    // 8. Confirmation email to the visitor is OFF by default because it can be
+    //    abused to email strangers.
+    //    Even then: one per address per day.
+    if (
+      process.env.SEND_CONFIRMATION_EMAILS === 'true' &&
+      rateLimit(`getstarted:confirm:${validatedData.email.toLowerCase()}`, 1, 24 * 60 * 60 * 1000)
+    ) {
+      const userEmailContent = `
+Dear ${safeName},
 
 Thank you for requesting a demo of Nyansapo AI's assessment platform!
 
@@ -163,11 +225,13 @@ Our team will review your request and contact you shortly at ${validatedData.ema
 
 You can also book a session with us here: ${DEMO_BOOKING_URL}
 
+If you did not submit this request, you can ignore this email.
+
 Best regards,
 The Nyansapo AI Team
 `
 
-    const userHtml = `
+      const userHtml = `
 <!DOCTYPE html>
 <html>
 <body style="margin:0;padding:0;background-color:${BRAND.surface};">
@@ -186,7 +250,7 @@ The Nyansapo AI Team
               <div style="width:48px;height:48px;border-radius:50%;background-color:#e8f2f8;text-align:center;line-height:48px;margin-bottom:20px;">
                 <span style="font-family:Arial,sans-serif;font-size:22px;color:${BRAND.blue};">&#10003;</span>
               </div>
-              <h1 style="margin:0 0 12px 0;font-family:Arial,sans-serif;font-size:22px;color:${BRAND.dark};">Thanks for requesting a demo, ${escapeHtml(validatedData.name.split(' ')[0])}!</h1>
+              <h1 style="margin:0 0 12px 0;font-family:Arial,sans-serif;font-size:22px;color:${BRAND.dark};">Thanks for requesting a demo, ${escapeHtml(safeName.split(' ')[0])}!</h1>
               <p style="margin:0 0 24px 0;font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:${BRAND.textMuted};">
                 We've received your request to explore Nyansapo AI. Here's what you shared:
               </p>
@@ -224,12 +288,8 @@ The Nyansapo AI Team
                 </tr>
               </table>
 
-              <p style="margin:10px 0 0 0;font-family:Arial,sans-serif;font-size:12px;line-height:1.6;color:${BRAND.textMuted};">
-                ${DEMO_BOOKING_URL}
-              </p>
-
-              <p style="margin:24px 0 0 0;font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:${BRAND.textMuted};">
-                Need to make a change? Just reply to this email.
+              <p style="margin:24px 0 0 0;font-family:Arial,sans-serif;font-size:12px;line-height:1.6;color:${BRAND.textMuted};">
+                If you did not submit this request, you can ignore this email.
               </p>
 
               <p style="margin:24px 0 0 0;font-family:Arial,sans-serif;font-size:14px;color:${BRAND.dark};">
@@ -252,68 +312,28 @@ The Nyansapo AI Team
 </body>
 </html>`
 
-    const transporter = createTransporter()
-
-    // Send email to your team
-    await transporter.sendMail({
-      from: `"Nyansapo AI" <${process.env.SMTP_USER}>`,
-      to: process.env.SMTP_USER,
-      replyTo: validatedData.email,
-      subject: `New Demo Request: ${validatedData.name} (${entityTypeDisplay})`,
-      text: emailContent,
-      html: internalHtml,
-    })
-
-    // Send confirmation email to the user
-    await transporter.sendMail({
-      from: `"Nyansapo AI" <${process.env.SMTP_USER}>`,
-      to: validatedData.email,
-      subject: 'Your Nyansapo AI Demo Request is Confirmed',
-      text: userEmailContent,
-      html: userHtml,
-    })
+      await mailer.sendMail({
+        from: `"Nyansapo AI" <${process.env.SMTP_USER}>`,
+        to: validatedData.email,
+        subject: 'Your Nyansapo AI Demo Request is Confirmed',
+        text: userEmailContent,
+        html: userHtml,
+      })
+    }
 
     return NextResponse.json(
-      {
-        success: true,
-        message: 'Demo request submitted successfully. Confirmation email sent.',
-      },
+      { success: true, message: 'Demo request submitted successfully.' },
       { status: 200 }
     )
   } catch (error: unknown) {
-    // NOTE: never console.error(error) directly here. Nodemailer connection
-    // failures carry raw socket/TLS objects on the error, and Node's
-    // util.inspect can throw while trying to pretty-print those
-    // (TypeError: Cannot read properties of undefined (reading 'value')),
-    // which crashes this route before a response is ever sent. Log a safe,
-    // flattened shape instead.
-
-    if (error instanceof z.ZodError) {
-      console.error('Demo request validation failed:', error.flatten())
-      return NextResponse.json(
-        {
-          error: 'Validation failed',
-          details: error.errors,
-        },
-        { status: 400 }
-      )
-    }
-
-    const safeMessage = error instanceof Error ? error.message : String(error)
-    const safeStack = error instanceof Error ? error.stack : undefined
-    console.error('Error submitting demo request:', safeMessage)
-    if (safeStack) console.error(safeStack)
-
-    return NextResponse.json(
-      {
-        error: 'Failed to submit demo request',
-        details: safeMessage,
-      },
-      { status: 500 }
+    // Log only a flat message. Nodemailer errors carry raw socket objects that
+    // can crash util.inspect, and the form body contains personal data.
+    console.error(
+      'Demo request error:',
+      error instanceof Error ? error.message : String(error)
     )
+    return NextResponse.json({ error: 'Failed to submit demo request.' }, { status: 500 })
   }
 }
 
-export async function GET() {
-  return NextResponse.json({ error: 'Method not allowed. Please use POST.' }, { status: 405 })
-}
+// No GET handler on purpose: Next.js returns 405 automatically.
