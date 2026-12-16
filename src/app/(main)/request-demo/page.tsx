@@ -17,10 +17,13 @@ import {
   ArrowLeft,
   ArrowRight,
 } from "lucide-react"
+import { useFormToken } from "@/lib/useFormToken"
 
 const TURNSTILE_SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || ""
+const DEMO_BOOKING_URL = "https://calendar.app.google/Zk4SJDj6XtUtRS4H8"
 
 // ─── Static content (matches the approved mockup, field for field) ──────────
+// The option values below must match the allowed lists in /api/getstarted.
 
 const COUNTRIES = ["Kenya", "Ghana", "Nigeria", "South Africa", "Other"]
 
@@ -124,6 +127,7 @@ export default function RequestDemoPage() {
   const [website, setWebsite] = useState("") // honeypot
   const [turnstileToken, setTurnstileToken] = useState("")
   const turnstileRef = useRef<TurnstileInstance>(null)
+  const { getFormToken, refreshFormToken } = useFormToken()
 
   const totalSteps = STEPS.length
 
@@ -219,7 +223,12 @@ export default function RequestDemoPage() {
       const response = await fetch("/api/getstarted", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...formData, website, turnstileToken }),
+        body: JSON.stringify({
+          ...formData,
+          website,
+          turnstileToken,
+          formToken: getFormToken(),
+        }),
       })
 
       // The server may return a non-JSON error page
@@ -232,9 +241,10 @@ export default function RequestDemoPage() {
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to submit request. Please try again.")
     } finally {
-      // Each token works only once
+      // Each Turnstile token and each form token works for one attempt
       turnstileRef.current?.reset()
       setTurnstileToken("")
+      refreshFormToken()
       setIsSubmitting(false)
     }
   }
@@ -255,19 +265,29 @@ export default function RequestDemoPage() {
           <p className="text-sm text-muted-foreground font-body mb-8">
             We&apos;ll contact you at <strong className="text-foreground">{formData.email}</strong>.
           </p>
-          <button
-            type="button"
-            onClick={() => {
-              setIsSubmitted(false)
-              setFormData(EMPTY_FORM)
-              setWebsite("")
-              setError(null)
-              setStep(1)
-            }}
-            className="bg-primary text-primary-foreground font-bold px-8 py-3 rounded-lg hover:opacity-90 transition-all font-body"
-          >
-            Request Another Demo
-          </button>
+          <div className="flex flex-col sm:flex-row gap-3 justify-center">
+            <a
+              href={DEMO_BOOKING_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="bg-accent text-accent-foreground font-bold px-8 py-3 rounded-lg hover:opacity-90 transition-all font-body"
+            >
+              Book a time now
+            </a>
+            <button
+              type="button"
+              onClick={() => {
+                setIsSubmitted(false)
+                setFormData(EMPTY_FORM)
+                setWebsite("")
+                setError(null)
+                setStep(1)
+              }}
+              className="bg-primary text-primary-foreground font-bold px-8 py-3 rounded-lg hover:opacity-90 transition-all font-body"
+            >
+              Request Another Demo
+            </button>
+          </div>
         </div>
       </div>
     )
@@ -519,6 +539,7 @@ export default function RequestDemoPage() {
                       <Turnstile
                         ref={turnstileRef}
                         siteKey={TURNSTILE_SITE_KEY}
+                        options={{ action: "getstarted" }}
                         onSuccess={(token) => {
                           setTurnstileToken(token)
                           setError(null)

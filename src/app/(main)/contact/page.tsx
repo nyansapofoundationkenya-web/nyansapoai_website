@@ -9,6 +9,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { Button } from "@/components/ui/button"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { AlertCircle, CheckCircle2, Mail } from "lucide-react"
+import { useFormToken } from "@/lib/useFormToken"
 
 const TURNSTILE_SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || ""
 const VERIFICATION_LOAD_ERROR = "Verification could not load. Please refresh the page and try again."
@@ -42,6 +43,10 @@ const isValidUrl = (url: string): boolean => {
   }
 }
 
+// Mirrors the server rule: links are not allowed in the message
+const messageHasLink = (text: string): boolean =>
+  /https?:\/\/|www\.|\b(?:share\.google|goo\.gl|bit\.ly|tinyurl\.com|cutt\.ly|rb\.gy|is\.gd|t\.co)\b|\b[a-z0-9-]+\.[a-z]{2,}\/\S/i.test(text)
+
 export default function Contact() {
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [isSubmitted, setIsSubmitted] = useState(false)
@@ -53,6 +58,7 @@ export default function Contact() {
   const [website, setWebsite] = useState("") // honeypot
   const [turnstileToken, setTurnstileToken] = useState("")
   const turnstileRef = useRef<TurnstileInstance>(null)
+  const { getFormToken, refreshFormToken } = useFormToken()
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target
@@ -93,6 +99,9 @@ export default function Contact() {
     if (companyUrl && (companyUrl.length > 200 || !isValidUrl(companyUrl))) {
       errors.companyUrl = "Please enter a valid website URL (e.g., example.com or https://example.com)"
     }
+    if (messageHasLink(formData.message)) {
+      errors.message = "Please remove links from your message. Use the Organization Website field instead."
+    }
 
     setValidationErrors(errors)
     return Object.keys(errors).length === 0
@@ -119,6 +128,7 @@ export default function Contact() {
           companyUrl: normalizeUrl(formData.companyUrl),
           website,
           turnstileToken,
+          formToken: getFormToken(),
         }),
       })
 
@@ -134,9 +144,10 @@ export default function Contact() {
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to submit form. Please try again.")
     } finally {
-      // Each token works only once
+      // Each Turnstile token and each form token works for one attempt
       turnstileRef.current?.reset()
       setTurnstileToken("")
+      refreshFormToken()
       setIsSubmitting(false)
     }
   }
@@ -399,6 +410,9 @@ export default function Contact() {
                     disabled={isSubmitting}
                     placeholder="How can we help you?"
                   />
+                  {validationErrors.message && (
+                    <p className="text-red-400 text-xs mt-1">{validationErrors.message}</p>
+                  )}
                   <p className="text-gray-400 text-xs text-right">{formData.message.length}/1000</p>
                 </div>
 
@@ -408,7 +422,7 @@ export default function Contact() {
                     <Turnstile
                       ref={turnstileRef}
                       siteKey={TURNSTILE_SITE_KEY}
-                      options={{ theme: "dark" }}
+                      options={{ theme: "dark", action: "contact" }}
                       onSuccess={(token) => {
                         setTurnstileToken(token)
                         // Clear only verification errors, so server errors stay visible

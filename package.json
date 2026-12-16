@@ -44,6 +44,7 @@
     "@vercel/analytics": "1.0.2",
     "africastalking": "^0.8.0",
     "axios": "1.5.1",
+    "botid": "^1.5.15",
     "class-variance-authority": "0.7.0",
     "clsx": "2.0.0",
     "date-fns": "2.30.0",
